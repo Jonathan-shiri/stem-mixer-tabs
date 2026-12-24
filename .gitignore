@@ -1,0 +1,32 @@
+# Python / Virtualenvs / Caches
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.run/
+*.tsbuildinfo
+backend/data/
+backend/bin/
+
+# Node / Frontend builds
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/android/app/src/main/assets/public/
+
+# Android Gradle / Build / Local SDK paths
+frontend/android/.gradle/
+frontend/android/build/
+frontend/android/app/build/
+frontend/android/capacitor-cordova-android-plugins/build/
+frontend/android/local.properties
+*.apk
+*.aab
+
+# Large (>100MB) ONNX weights (exceeds GitHub 100MB file limit; re-export locally via Demucs)
+**/htdemucs_6s_core.onnx
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+*.log

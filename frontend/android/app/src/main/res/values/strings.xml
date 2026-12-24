@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">MusiMix</string>
+    <string name="title_activity_main">MusiMix</string>
+    <string name="package_name">com.musimix.studio</string>
+    <string name="custom_url_scheme">com.musimix.studio</string>
+</resources>
