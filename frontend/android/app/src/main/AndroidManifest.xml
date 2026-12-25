@@ -50,6 +50,7 @@
 
         <service
             android:name=".MusiMixSeparationService"
+            android:process=":ai"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
     </application>

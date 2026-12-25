@@ -37,26 +37,34 @@ public class MusiMixSeparationService extends Service {
     public static final String EXTRA_INPUT_PATH = "inputPath";
     public static final String EXTRA_JOB_ID = "jobId";
 
+    public static final String ACTION_PROGRESS = "com.musimix.studio.ACTION_SEPARATION_PROGRESS";
+    public static final String ACTION_COMPLETE = "com.musimix.studio.ACTION_SEPARATION_COMPLETE";
+    public static final String ACTION_ERROR = "com.musimix.studio.ACTION_SEPARATION_ERROR";
+
+    public static final String EXTRA_STAGE = "stage";
+    public static final String EXTRA_PROGRESS = "progress";
+    public static final String EXTRA_RESULT_JSON = "resultJson";
+    public static final String EXTRA_ERROR = "error";
+
     private static final String CHANNEL_ID = "musimix_separation";
     private static final int NOTIFICATION_ID = 44100;
 
+    // Verified low-RAM 1.95s (85,995 samples, 84 STFT frames) HTDemucs core
     private static final String MODEL_ASSET_PATH = "models/htdemucs_6s_core.onnx";
+    private static final String LOCAL_MODEL_NAME = "htdemucs_6s_core_v2.onnx";
     private static final int TARGET_SR = 44100;
-    private static final int SEGMENT_SAMPLES = 343980;
-    private static final int HOP_SAMPLES = 257985;
-    private static final int OVERLAP_SAMPLES = SEGMENT_SAMPLES - HOP_SAMPLES; // 85995
+    private static final int SEGMENT_SAMPLES = 85995;
+    private static final int HOP_SAMPLES = 64496;
+    private static final int OVERLAP_SAMPLES = SEGMENT_SAMPLES - HOP_SAMPLES; // 21499
     private static final int NFFT = 4096;
     private static final int STFT_HOP = 1024;
     private static final int PAD_LEFT = 1536;
-    private static final int PAD_RIGHT = 1620;
-    private static final int PADDED_LEN = SEGMENT_SAMPLES + PAD_LEFT + PAD_RIGHT;
-    private static final int FREQ_BINS = NFFT / 2;
-    private static final int SPEC_FRAMES = 336;
+    private static final int PAD_RIGHT = 1557;
+    private static final int PADDED_LEN = SEGMENT_SAMPLES + PAD_LEFT + PAD_RIGHT; // 89088
+    private static final int FREQ_BINS = NFFT / 2; // 2048
+    private static final int SPEC_FRAMES = 84;
     private static final int PEAK_BUCKETS = 160;
 
-    private static final String[] DEMUCS_SOURCES = {
-        "drums", "bass", "other", "vocals", "guitar", "piano"
-    };
     private static final String[] ALL_OUT_NAMES = {
         "drums", "bass", "other", "vocals", "guitar", "piano", "palmas", "cajon", "jaleo"
     };
@@ -87,8 +95,8 @@ public class MusiMixSeparationService extends Service {
     }
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private static volatile OrtEnvironment ortEnv;
-    private static volatile OrtSession ortSession;
+    private volatile OrtEnvironment ortEnv;
+    private volatile OrtSession ortSession;
 
     @Override
     public void onCreate() {
@@ -128,8 +136,18 @@ public class MusiMixSeparationService extends Service {
 
     @Override
     public void onDestroy() {
+        closeSession();
         executor.shutdownNow();
         super.onDestroy();
+    }
+
+    private synchronized void closeSession() {
+        if (ortSession != null) {
+            try {
+                ortSession.close();
+            } catch (Exception ignored) {}
+            ortSession = null;
+        }
     }
 
     private void ensureChannel() {
@@ -159,7 +177,7 @@ public class MusiMixSeparationService extends Service {
         return new NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("MusiMix AI")
             .setContentText(text)
-            .setSmallIcon(getApplicationInfo().icon)
+            .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(pi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -172,7 +190,11 @@ public class MusiMixSeparationService extends Service {
         if (nm != null) {
             nm.notify(NOTIFICATION_ID, buildNotification(stage, progress));
         }
-        MusiMixOnnxPlugin.onServiceProgress(stage, progress);
+        Intent b = new Intent(ACTION_PROGRESS);
+        b.setPackage(getPackageName());
+        b.putExtra(EXTRA_STAGE, stage);
+        b.putExtra(EXTRA_PROGRESS, progress);
+        sendBroadcast(b);
     }
 
     private synchronized OrtSession getOrLoadSession() throws Exception {
@@ -184,9 +206,13 @@ public class MusiMixSeparationService extends Service {
         if (!modelsDir.exists()) {
             modelsDir.mkdirs();
         }
-        File localModel = new File(modelsDir, "htdemucs_6s_core.onnx");
+        File legacyModel = new File(modelsDir, "htdemucs_6s_core.onnx");
+        if (legacyModel.exists()) {
+            legacyModel.delete();
+        }
+        File localModel = new File(modelsDir, LOCAL_MODEL_NAME);
         if (!localModel.exists() || localModel.length() < 10_000_000L) {
-            reportProgress("Copying Demucs 6-stem AI model...", 32);
+            reportProgress("Copying compact Demucs AI model...", 32);
             AssetManager am = getAssets();
             try (InputStream in = am.open(MODEL_ASSET_PATH);
                  FileOutputStream out = new FileOutputStream(localModel)) {
@@ -197,10 +223,12 @@ public class MusiMixSeparationService extends Service {
                 }
             }
         }
-        reportProgress("Initializing background ONNX Runtime...", 38);
+        reportProgress("Initializing low-RAM ONNX Runtime...", 38);
         OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
-        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-        opts.setMemoryPatternOptimization(true);
+        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT);
+        opts.setCPUArenaAllocator(false);
+        opts.setMemoryPatternOptimization(false);
+        opts.addConfigEntry("session.set_denormal_as_zero", "1");
         opts.setIntraOpNumThreads(Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())));
         opts.setInterOpNumThreads(1);
         ortSession = ortEnv.createSession(localModel.getAbsolutePath(), opts);
@@ -241,7 +269,7 @@ public class MusiMixSeparationService extends Service {
                 outStreams[k].write(dummyHeader);
             }
 
-            // Reused preallocated buffers (~26 MB total regardless of track duration!)
+            // Reused tiny fixed buffers (~7 MB Java heap total regardless of song length)
             float[] mixBuf = new float[2 * SEGMENT_SAMPLES];
             float[] magBuf = new float[4 * FREQ_BINS * SPEC_FRAMES];
             float[] fftRe = new float[NFFT];
@@ -249,7 +277,6 @@ public class MusiMixSeparationService extends Service {
             float[] paddedL = new float[PADDED_LEN];
             float[] paddedR = new float[PADDED_LEN];
             float[] olaL = new float[PADDED_LEN];
-            float[] olaR = new float[PADDED_LEN];
             float[] envBuf = new float[PADDED_LEN];
 
             float[][] chunkOutL = new float[6][SEGMENT_SAMPLES];
@@ -297,7 +324,7 @@ public class MusiMixSeparationService extends Service {
                         );
                         reconstructSpecChannel(
                             specFb, specStemBase + 2 * planeSize, specStemBase + 3 * planeSize,
-                            fftRe, fftIm, olaR, envBuf, chunkOutR[s]
+                            fftRe, fftIm, olaL, envBuf, chunkOutR[s]
                         );
                         int xtBaseL = (s * 2) * SEGMENT_SAMPLES;
                         int xtBaseR = (s * 2 + 1) * SEGMENT_SAMPLES;
@@ -312,7 +339,6 @@ public class MusiMixSeparationService extends Service {
                     }
                 }
 
-                // Finalize & stream-write [0 .. flushCount) to WAV files on disk
                 int flushCount = (chunkIdx < numChunks - 1) ? HOP_SAMPLES : copyLen;
                 float[] sL = new float[6];
                 float[] sR = new float[6];
@@ -332,17 +358,13 @@ public class MusiMixSeparationService extends Service {
                         }
                     }
 
-                    int globalIdx = writtenFrames;
-                    int bucket = Math.min(PEAK_BUCKETS - 1, (int) ((long) globalIdx * PEAK_BUCKETS / totalSamples));
-
+                    int bucket = Math.min(PEAK_BUCKETS - 1, (int) ((long) writtenFrames * PEAK_BUCKETS / totalSamples));
                     for (int s = 0; s < 6; s++) {
                         writeStereoFrame(outStreams[s], pcmOutScratch, sL[s], sR[s]);
                         float pk = Math.max(Math.abs(sL[s]), Math.abs(sR[s]));
                         if (pk > peaks[s][bucket]) peaks[s][bucket] = pk;
                     }
 
-                    // Streaming Flamenco derived stems: 6=palmas, 7=cajon, 8=jaleo
-                    // Index map: 0=drums, 2=other, 5=piano
                     float palmL = palmasHpfL.process(sL[0]);
                     float palmR = palmasHpfR.process(sR[0]);
                     float cajL = sL[0] - palmL;
@@ -364,7 +386,6 @@ public class MusiMixSeparationService extends Service {
                     writtenFrames++;
                 }
 
-                // Save overlapping tail for the next chunk
                 if (chunkIdx < numChunks - 1) {
                     for (int j = 0; j < OVERLAP_SAMPLES; j++) {
                         int srcPos = HOP_SAMPLES + j;
@@ -377,11 +398,10 @@ public class MusiMixSeparationService extends Service {
                     }
                 }
 
-                int pct = 42 + (int) Math.round(40.0 * (chunkIdx + 1) / numChunks);
+                int pct = 42 + (int) Math.round(45.0 * (chunkIdx + 1) / numChunks);
                 reportProgress("Demucs AI · Chunk " + (chunkIdx + 1) + "/" + numChunks, pct);
             }
 
-            // Close and patch all 9 WAV headers on disk
             JSObject stemFilesJson = new JSObject();
             JSObject peaksJson = new JSObject();
             for (int k = 0; k < ALL_OUT_NAMES.length; k++) {
@@ -404,15 +424,23 @@ public class MusiMixSeparationService extends Service {
             ret.put("duration", (double) writtenFrames / TARGET_SR);
             ret.put("stemFiles", stemFilesJson);
             ret.put("peaks", peaksJson);
-            MusiMixOnnxPlugin.onServiceComplete(ret);
-        } catch (Exception e) {
-            MusiMixOnnxPlugin.onServiceError("Native ONNX Demucs failed: " + e.getMessage());
+
+            Intent done = new Intent(ACTION_COMPLETE);
+            done.setPackage(getPackageName());
+            done.putExtra(EXTRA_RESULT_JSON, ret.toString());
+            sendBroadcast(done);
+        } catch (Throwable e) {
+            Intent err = new Intent(ACTION_ERROR);
+            err.setPackage(getPackageName());
+            err.putExtra(EXTRA_ERROR, "Native ONNX Demucs failed: " + e.getMessage());
+            sendBroadcast(err);
         } finally {
             for (BufferedOutputStream os : outStreams) {
                 if (os != null) {
                     try { os.close(); } catch (IOException ignored) {}
                 }
             }
+            closeSession();
             if (inputFile.exists()) {
                 inputFile.delete();
             }

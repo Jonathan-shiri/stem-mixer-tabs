@@ -1,9 +1,10 @@
 package com.musimix.studio;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.content.res.AssetManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
@@ -38,35 +39,68 @@ public class MusiMixOnnxPlugin extends Plugin {
     private static volatile String pendingSharedFileName;
     private static volatile String pendingSharedMimeType;
 
+    private BroadcastReceiver serviceReceiver;
+
     @Override
     public void load() {
         activeInstance = this;
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(MusiMixSeparationService.ACTION_PROGRESS);
+        filter.addAction(MusiMixSeparationService.ACTION_COMPLETE);
+        filter.addAction(MusiMixSeparationService.ACTION_ERROR);
+
+        serviceReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null) return;
+                String action = intent.getAction();
+                if (MusiMixSeparationService.ACTION_PROGRESS.equals(action)) {
+                    String stage = intent.getStringExtra(MusiMixSeparationService.EXTRA_STAGE);
+                    int progress = intent.getIntExtra(MusiMixSeparationService.EXTRA_PROGRESS, 0);
+                    JSObject data = new JSObject();
+                    data.put("stage", stage != null ? stage : "Separating stems...");
+                    data.put("progress", progress);
+                    notifyListeners("musimixProgress", data);
+                } else if (MusiMixSeparationService.ACTION_COMPLETE.equals(action)) {
+                    PluginCall call = activeSeparationCall;
+                    activeSeparationCall = null;
+                    if (call != null) {
+                        try {
+                            String json = intent.getStringExtra(MusiMixSeparationService.EXTRA_RESULT_JSON);
+                            call.resolve(new JSObject(json != null ? json : "{}"));
+                        } catch (Exception e) {
+                            call.reject("Invalid AI result payload: " + e.getMessage());
+                        }
+                    }
+                } else if (MusiMixSeparationService.ACTION_ERROR.equals(action)) {
+                    PluginCall call = activeSeparationCall;
+                    activeSeparationCall = null;
+                    if (call != null) {
+                        String msg = intent.getStringExtra(MusiMixSeparationService.EXTRA_ERROR);
+                        call.reject(msg != null ? msg : "Background AI separation failed");
+                    }
+                }
+            }
+        };
+
+        ContextCompat.registerReceiver(
+            getContext(),
+            serviceReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        );
     }
 
-    public static void onServiceProgress(String stage, int progress) {
-        MusiMixOnnxPlugin inst = activeInstance;
-        if (inst != null) {
-            JSObject data = new JSObject();
-            data.put("stage", stage);
-            data.put("progress", progress);
-            inst.notifyListeners("musimixProgress", data);
+    @Override
+    protected void handleOnDestroy() {
+        if (serviceReceiver != null) {
+            try {
+                getContext().unregisterReceiver(serviceReceiver);
+            } catch (Exception ignored) {}
+            serviceReceiver = null;
         }
-    }
-
-    public static void onServiceComplete(JSObject result) {
-        PluginCall call = activeSeparationCall;
-        activeSeparationCall = null;
-        if (call != null) {
-            call.resolve(result);
-        }
-    }
-
-    public static void onServiceError(String message) {
-        PluginCall call = activeSeparationCall;
-        activeSeparationCall = null;
-        if (call != null) {
-            call.reject(message);
-        }
+        activeInstance = null;
+        super.handleOnDestroy();
     }
 
     @SuppressWarnings("deprecation")
