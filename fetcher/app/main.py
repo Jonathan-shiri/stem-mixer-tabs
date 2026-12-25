@@ -31,6 +31,14 @@ INSTAGRAM_URL_RE = re.compile(
     r"(?:https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/[A-Za-z0-9_-]+)",
     re.IGNORECASE,
 )
+TIKTOK_URL_RE = re.compile(
+    r"(?:https?://(?:www\.|vm\.|vt\.|m\.)?tiktok\.com/.+)",
+    re.IGNORECASE,
+)
+SOUNDCLOUD_URL_RE = re.compile(
+    r"(?:https?://(?:www\.|m\.)?soundcloud\.com/.+)",
+    re.IGNORECASE,
+)
 NEXT_DATA_RE = re.compile(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.DOTALL)
 
 HEADERS = {
@@ -56,7 +64,8 @@ class TrackInfo(BaseModel):
     spotify_url: Optional[str] = None
     youtube_url: Optional[str] = None
     instagram_url: Optional[str] = None
-    source_type: Literal["spotify", "youtube", "instagram", "upload"] = "spotify"
+    media_url: Optional[str] = None
+    source_type: Literal["spotify", "youtube", "instagram", "tiktok", "soundcloud", "upload"] = "spotify"
 
 
 class ResolveUrlRequest(BaseModel):
@@ -114,6 +123,11 @@ def _yt_opts(extra: Optional[dict] = None) -> dict:
         "quiet": True,
         "no_warnings": True,
     }
+    pot_url = os.getenv("POT_BASE_URL", "").strip()
+    if pot_url:
+        opts["extractor_args"] = {
+            "youtubepot-bgutilhttp": {"base_url": [pot_url]},
+        }
     cookies_file = _get_cookies_file()
     if cookies_file:
         opts["cookiefile"] = cookies_file
@@ -179,29 +193,35 @@ def _resolve_youtube_sync(url: str) -> ResolveUrlResponse:
     return ResolveUrlResponse(kind="track", title=title, cover_url=cover, tracks=[track])
 
 
-def _resolve_instagram_sync(url: str) -> ResolveUrlResponse:
+def _resolve_single_media_sync(
+    url: str,
+    source_type: Literal["instagram", "tiktok", "soundcloud"],
+    fallback_label: str,
+) -> ResolveUrlResponse:
     with yt_dlp.YoutubeDL(_yt_opts({"noplaylist": True, "skip_download": True})) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:
         raise RuntimeError(
-            "Could not extract Instagram metadata (post must be public unless cookies are configured)."
+            f"Could not extract {fallback_label} metadata (post must be public unless cookies are configured)."
         )
     if info.get("entries"):
         info = next((e for e in info["entries"] if e), info)
-    ig_id = info.get("id") or hashlib.sha1(url.encode("utf-8")).hexdigest()[:10]
-    raw_title = (info.get("title") or info.get("description") or "Instagram Audio").strip()
-    title = raw_title.splitlines()[0][:80] or "Instagram Reel"
-    artist = info.get("uploader") or info.get("channel") or "Instagram"
+    item_id = info.get("id") or hashlib.sha1(url.encode("utf-8")).hexdigest()[:10]
+    raw_title = (info.get("title") or info.get("description") or f"{fallback_label} Audio").strip()
+    title = raw_title.splitlines()[0][:80] or fallback_label
+    artist = info.get("uploader") or info.get("channel") or fallback_label
     dur = info.get("duration")
     cover = info.get("thumbnail")
+    web_url = info.get("webpage_url") or url
     track = TrackInfo(
-        id=ig_id,
+        id=item_id,
         title=title,
         artist=artist,
         duration_ms=int(dur * 1000) if dur else None,
         cover_url=cover,
-        instagram_url=info.get("webpage_url") or url,
-        source_type="instagram",
+        instagram_url=web_url if source_type == "instagram" else None,
+        media_url=web_url,
+        source_type=source_type,
     )
     return ResolveUrlResponse(kind="track", title=title, cover_url=cover, tracks=[track])
 
@@ -318,13 +338,16 @@ def _download_mp3_sync(track: TrackInfo) -> Path:
     primary_artist = track.artist.split(",")[0].strip()
     if track.source_type == "youtube" and track.youtube_url:
         queries = [track.youtube_url]
-    elif track.source_type == "instagram" and track.instagram_url:
-        queries = [track.instagram_url]
+    elif track.source_type == "instagram" and (track.instagram_url or track.media_url):
+        queries = [track.instagram_url or track.media_url or ""]
+    elif track.source_type in ("tiktok", "soundcloud") and track.media_url:
+        queries = [track.media_url]
     else:
         queries = [
             f"ytsearch1:{primary_artist} - {track.title} official audio",
             f"ytsearch1:{primary_artist} - {track.title}",
             f"ytsearch1:{track.artist} - {track.title}",
+            f"scsearch1:{primary_artist} - {track.title}",
         ]
 
     last_err: Optional[Exception] = None
@@ -395,14 +418,18 @@ async def resolve_link(req: ResolveUrlRequest) -> ResolveUrlResponse:
         if YOUTUBE_URL_RE.search(url):
             return await asyncio.to_thread(_resolve_youtube_sync, url)
         if INSTAGRAM_URL_RE.search(url):
-            return await asyncio.to_thread(_resolve_instagram_sync, url)
+            return await asyncio.to_thread(_resolve_single_media_sync, url, "instagram", "Instagram")
+        if TIKTOK_URL_RE.search(url):
+            return await asyncio.to_thread(_resolve_single_media_sync, url, "tiktok", "TikTok")
+        if SOUNDCLOUD_URL_RE.search(url):
+            return await asyncio.to_thread(_resolve_single_media_sync, url, "soundcloud", "SoundCloud")
         m = SPOTIFY_URL_RE.search(url)
         if m:
             kind = m.group(1) or m.group(3)
             entity_id = m.group(2) or m.group(4)
             return await _resolve_spotify(kind, entity_id)
         raise ValueError(
-            "Unsupported link. Paste a Spotify, YouTube, or public Instagram post/reel URL."
+            "Unsupported link. Paste a Spotify, YouTube, TikTok, SoundCloud, or public Instagram URL."
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

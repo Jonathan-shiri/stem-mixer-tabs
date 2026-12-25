@@ -1,8 +1,12 @@
 package com.musimix.studio;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.AssetManager;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.OpenableColumns;
 import android.util.Base64;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -14,6 +18,7 @@ import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -24,6 +29,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @CapacitorPlugin(name = "MusiMixNative")
 public class MusiMixOnnxPlugin extends Plugin {
@@ -46,6 +53,145 @@ public class MusiMixOnnxPlugin extends Plugin {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private volatile OrtEnvironment ortEnv;
     private volatile OrtSession ortSession;
+
+    private static volatile MusiMixOnnxPlugin activeInstance;
+    private static final Object SHARE_LOCK = new Object();
+    private static volatile String pendingSharedUrl;
+    private static volatile File pendingSharedAudioFile;
+    private static volatile String pendingSharedFileName;
+    private static volatile String pendingSharedMimeType;
+
+    @Override
+    public void load() {
+        activeInstance = this;
+    }
+
+    @SuppressWarnings("deprecation")
+    public static void handleIncomingIntent(Context ctx, Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) {
+            return;
+        }
+        String type = intent.getType();
+        if (type != null && type.startsWith("text/")) {
+            String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (text != null && !text.trim().isEmpty()) {
+                Matcher m = Pattern.compile("(https?://\\S+|spotify:\\S+)").matcher(text);
+                String extracted = m.find() ? m.group(1) : text.trim();
+                synchronized (SHARE_LOCK) {
+                    pendingSharedUrl = extracted;
+                    pendingSharedAudioFile = null;
+                    pendingSharedFileName = null;
+                    pendingSharedMimeType = null;
+                }
+                notifyShareReady();
+            }
+            return;
+        }
+        Uri streamUri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+        if (streamUri != null) {
+            try {
+                String fileName = queryDisplayName(ctx, streamUri);
+                if (fileName == null || fileName.trim().isEmpty()) {
+                    fileName = "shared_audio.mp3";
+                }
+                File tmp = new File(ctx.getCacheDir(), "musimix_shared_" + System.currentTimeMillis() + ".bin");
+                try (InputStream in = ctx.getContentResolver().openInputStream(streamUri);
+                     FileOutputStream out = new FileOutputStream(tmp)) {
+                    if (in == null) return;
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                }
+                synchronized (SHARE_LOCK) {
+                    if (pendingSharedAudioFile != null && pendingSharedAudioFile.exists()) {
+                        pendingSharedAudioFile.delete();
+                    }
+                    pendingSharedUrl = null;
+                    pendingSharedAudioFile = tmp;
+                    pendingSharedFileName = fileName;
+                    pendingSharedMimeType = type != null ? type : "audio/*";
+                }
+                notifyShareReady();
+            } catch (Exception ignored) {
+                // Ignore unreadable external share streams safely
+            }
+        }
+    }
+
+    private static String queryDisplayName(Context ctx, Uri uri) {
+        try (Cursor c = ctx.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                return c.getString(0);
+            }
+        } catch (Exception ignored) {
+            // fallback below
+        }
+        return uri.getLastPathSegment();
+    }
+
+    private static void notifyShareReady() {
+        MusiMixOnnxPlugin inst = activeInstance;
+        if (inst != null) {
+            JSObject ev = new JSObject();
+            ev.put("ready", true);
+            inst.notifyListeners("musimixShare", ev);
+        }
+    }
+
+    @PluginMethod
+    public void consumePendingShare(PluginCall call) {
+        final String url;
+        final File audioFile;
+        final String fileName;
+        final String mimeType;
+        synchronized (SHARE_LOCK) {
+            url = pendingSharedUrl;
+            audioFile = pendingSharedAudioFile;
+            fileName = pendingSharedFileName;
+            mimeType = pendingSharedMimeType;
+            pendingSharedUrl = null;
+            pendingSharedAudioFile = null;
+            pendingSharedFileName = null;
+            pendingSharedMimeType = null;
+        }
+        if (url != null) {
+            JSObject ret = new JSObject();
+            ret.put("hasShare", true);
+            ret.put("kind", "url");
+            ret.put("url", url);
+            call.resolve(ret);
+            return;
+        }
+        if (audioFile != null && audioFile.exists()) {
+            executor.execute(() -> {
+                try (FileInputStream in = new FileInputStream(audioFile);
+                     ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        baos.write(buf, 0, n);
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("hasShare", true);
+                    ret.put("kind", "audio");
+                    ret.put("fileName", fileName != null ? fileName : "shared_audio.mp3");
+                    ret.put("mimeType", mimeType != null ? mimeType : "audio/mpeg");
+                    ret.put("base64", Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP));
+                    call.resolve(ret);
+                } catch (Exception e) {
+                    call.reject("Failed to read shared audio: " + e.getMessage(), e);
+                } finally {
+                    audioFile.delete();
+                }
+            });
+            return;
+        }
+        JSObject ret = new JSObject();
+        ret.put("hasShare", false);
+        call.resolve(ret);
+    }
 
     // Precomputed FFT & Hann tables (initialized once)
     private static final float[] HANN_WIN = new float[NFFT];

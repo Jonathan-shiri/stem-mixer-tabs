@@ -181,6 +181,11 @@ export function App() {
 
   useEffect(() => {
     refreshJobs();
+    const base = getApiBaseUrl();
+    if (base) {
+      // Silently wake free-tier cloud fetcher (e.g. Render) when app opens
+      fetch(resolveApiUrl('/api/health')).catch(() => {});
+    }
     if (isNativeAndroid()) {
       MusiMixNative.getSavedServerUrl()
         .then(({ url }) => {
@@ -188,6 +193,7 @@ export function App() {
           if (clean && clean !== getApiBaseUrl()) {
             setApiBaseUrl(clean);
             setServerUrl(clean);
+            fetch(resolveApiUrl('/api/health')).catch(() => {});
             refreshJobs();
           }
         })
@@ -199,13 +205,65 @@ export function App() {
     setApiBaseUrl(url);
     const clean = getApiBaseUrl();
     setServerUrl(clean);
+    if (clean) {
+      fetch(resolveApiUrl('/api/health')).catch(() => {});
+    }
     if (isNativeAndroid()) {
       MusiMixNative.setSavedServerUrl({ url: clean }).catch(() => {});
     }
     refreshJobs();
   };
 
-  // Poll any active processing jobs
+  const handleUploadFileRef = useRef<(file: File) => void>(() => {});
+  const handleResolveUrlRef = useRef<(url: string) => void>(() => {});
+
+  // Listen for Android Share Intent (URL or Audio file shared via Share -> MusiMix)
+  useEffect(() => {
+    if (!isNativeAndroid()) return;
+    const processPending = async () => {
+      try {
+        const shared = await MusiMixNative.consumePendingShare();
+        if (!shared?.hasShare) return;
+        if (shared.kind === 'url' && shared.url) {
+          if (!getApiBaseUrl()) {
+            const saved = await MusiMixNative.getSavedServerUrl().catch(() => ({ url: '' }));
+            if (saved?.url) {
+              setApiBaseUrl(saved.url);
+              setServerUrl(getApiBaseUrl());
+            }
+          }
+          handleResolveUrlRef.current(shared.url);
+        } else if (shared.kind === 'audio' && shared.base64) {
+          const bin = atob(shared.base64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) {
+            bytes[i] = bin.charCodeAt(i);
+          }
+          const file = new File(
+            [bytes.buffer],
+            shared.fileName || 'shared_audio.mp3',
+            { type: shared.mimeType || 'audio/mpeg' }
+          );
+          handleUploadFileRef.current(file);
+        }
+      } catch {
+        // ignore transient share read error
+      }
+    };
+
+    processPending();
+    let removeFn: (() => Promise<void>) | undefined;
+    MusiMixNative.addListener('musimixShare', () => {
+      processPending();
+    })
+      .then((h) => {
+        removeFn = h.remove;
+      })
+      .catch(() => {});
+    return () => {
+      removeFn?.();
+    };
+  }, []);
   useEffect(() => {
     const activeIds = Object.values(jobsMap)
       .filter(
@@ -914,6 +972,9 @@ export function App() {
       setIsAnalyzingVocals(false);
     }
   };
+
+  handleResolveUrlRef.current = handleResolveUrl;
+  handleUploadFileRef.current = handleUploadFile;
 
   const isProcessing =
     activeJob !== null &&

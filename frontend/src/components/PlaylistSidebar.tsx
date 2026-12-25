@@ -5,6 +5,7 @@ import {
   BookmarkCheck,
   Check,
   CheckCircle2,
+  ClipboardPaste,
   CloudDownload,
   Disc3,
   Link2,
@@ -192,11 +193,33 @@ export const PlaylistSidebar: React.FC<PlaylistSidebarProps> = React.memo(({
         </p>
       </div>
 
-      {/* YouTube / Spotify / Instagram Link Input */}
+      {/* Social Media / Link Input */}
       <form onSubmit={handleSubmit} className="space-y-2">
-        <label className="block text-xs font-semibold text-zinc-300">
-          YouTube, Spotify or Instagram Link
-        </label>
+        <div className="flex items-center justify-between">
+          <label className="block text-xs font-semibold text-zinc-300">
+            Social Media Link
+          </label>
+          <button
+            type="button"
+            disabled={isResolving}
+            onClick={async () => {
+              try {
+                const txt = (await navigator.clipboard.readText()).trim();
+                if (txt) {
+                  setUrlInput(txt);
+                  onResolveUrl(txt);
+                }
+              } catch {
+                // clipboard permission unavailable in plain web browser
+              }
+            }}
+            className="flex items-center gap-1 rounded-md bg-zinc-800 px-2 py-0.5 text-[10px] font-semibold text-zinc-300 hover:bg-zinc-700 disabled:opacity-50"
+            title="Paste URL from clipboard & load"
+          >
+            <ClipboardPaste size={11} />
+            Paste & Load
+          </button>
+        </div>
         <div className="flex gap-2">
           <div className="relative flex-1">
             <Link2
@@ -207,7 +230,7 @@ export const PlaylistSidebar: React.FC<PlaylistSidebarProps> = React.memo(({
               type="text"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="YouTube, Spotify, or Instagram URL..."
+              placeholder="YouTube, Spotify, Instagram, TikTok..."
               className="w-full rounded-xl border border-zinc-700 bg-zinc-950 py-2 pl-8 pr-3 text-xs text-white placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
             />
           </div>

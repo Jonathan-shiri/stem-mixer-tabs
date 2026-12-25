@@ -23,7 +23,8 @@ export interface TrackInfo {
   spotify_url?: string | null;
   youtube_url?: string | null;
   instagram_url?: string | null;
-  source_type: 'spotify' | 'youtube' | 'instagram' | 'upload';
+  media_url?: string | null;
+  source_type: 'spotify' | 'youtube' | 'instagram' | 'tiktok' | 'soundcloud' | 'upload';
 }
 
 export interface ResolveUrlResponse {
