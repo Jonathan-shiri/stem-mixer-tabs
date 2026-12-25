@@ -4,6 +4,7 @@ import type {
   StemInfo,
   VocalAnalysisResponse,
 } from '../types';
+import { MusiMixNative, isNativeAndroid } from './nativeBridge';
 
 const DB_NAME = 'musimix_offline_v1';
 const DB_VERSION = 1;
@@ -115,6 +116,9 @@ export async function getOfflineStemBlobs(
 }
 
 export async function deleteOfflineJob(jobId: string): Promise<void> {
+  if (isNativeAndroid()) {
+    MusiMixNative.deleteNativeJob({ jobId }).catch(() => {});
+  }
   const db = await openDb();
   await txPromise(db, STORE_JOBS, 'readwrite', (s) => s.delete(jobId));
   await txPromise(db, STORE_BLOBS, 'readwrite', (s) => s.delete(jobId));

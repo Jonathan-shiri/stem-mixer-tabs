@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import type {
   GuitarTabResponse,
   JobStatus,
@@ -34,8 +35,16 @@ const GENERIC_META: Record<string, [string, string]> = {
   other: ['Other', '#64748b'],
 };
 
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
+const FLAMENCO_META: Record<string, [string, string]> = {
+  guitar: ['Guitarra (Guitar)', '#f59e0b'],
+  vocals: ['Cante (Singing)', '#ec4899'],
+  palmas: ['Palmas (Claps)', '#eab308'],
+  cajon: ['Cajón & Zapateado', '#06b6d4'],
+  bass: ['Bajo (Bass)', '#8b5cf6'],
+  jaleo: ['Jaleo / Accomp.', '#10b981'],
+};
+
+function uint8ToBase64(bytes: Uint8Array): string {
   let bin = '';
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -44,13 +53,54 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(bin);
 }
 
-function base64ToUint8Array(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
+async function streamStereoToNativeWav(
+  jobId: string,
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number
+): Promise<string> {
+  const { path } = await MusiMixNative.beginAudioUpload({
+    jobId,
+    totalFrames: left.length,
+    sampleRate,
+  });
+  const chunkFrames = 65536; // 256 KB raw PCM chunk per bridge call
+  const pcmBuf = new Uint8Array(chunkFrames * 4);
+  const view = new DataView(pcmBuf.buffer);
+  for (let start = 0; start < left.length; start += chunkFrames) {
+    const n = Math.min(chunkFrames, left.length - start);
+    for (let i = 0; i < n; i++) {
+      const sl = Math.max(-1, Math.min(1, left[start + i]));
+      const sr = Math.max(-1, Math.min(1, right[start + i]));
+      view.setInt16(i * 4, Math.round(sl * 32767), true);
+      view.setInt16(i * 4 + 2, Math.round(sr * 32767), true);
+    }
+    const slice = n === chunkFrames ? pcmBuf : pcmBuf.subarray(0, n * 4);
+    await MusiMixNative.appendAudioChunk({ jobId, base64: uint8ToBase64(slice) });
   }
-  return bytes;
+  return path;
+}
+
+async function loadOfflineStemArrayBuffer(
+  job: JobStatus,
+  stemName: string
+): Promise<ArrayBuffer | null> {
+  const blobs = await getOfflineStemBlobs(job.job_id);
+  const blob = blobs?.[stemName];
+  if (blob) {
+    return blob.arrayBuffer();
+  }
+  const stem = [...(job.stems || []), ...(job.flamenco_stems || [])].find(
+    (s) => s.name === stemName
+  );
+  if (stem?.url.startsWith('native://')) {
+    const fileSrc = Capacitor.convertFileSrc(stem.url.slice('native://'.length));
+    const resp = await fetch(fileSrc);
+    if (resp.ok) {
+      return resp.arrayBuffer();
+    }
+  }
+  return null;
 }
 
 export async function processFileOfflineOnDevice(
@@ -94,65 +144,105 @@ export async function processFileOfflineOnDevice(
   };
   onProgress(job);
 
-  const fileBuf = await file.arrayBuffer();
-  const decoded = await decodeAudioToStereo44k(fileBuf);
-  const { left, right, sampleRate, duration } = decoded;
+  let fileBuf: ArrayBuffer | null = await file.arrayBuffer();
+  let decoded: { left: Float32Array; right: Float32Array; sampleRate: number; duration: number } | null =
+    await decodeAudioToStereo44k(fileBuf);
+  fileBuf = null;
+  const sampleRate = decoded.sampleRate;
+  const duration = decoded.duration;
+
   job = { ...job, progress: 25, stage: 'Detecting rhythm & BPM...', duration };
   onProgress(job);
 
-  const rhythmInfo = detectRhythmAndBpmOffline(left, right, sampleRate, mode, 'auto');
+  const rhythmInfo = detectRhythmAndBpmOffline(decoded.left, decoded.right, sampleRate, mode, 'auto');
 
-  const baseStemsData: Record<string, { left: Float32Array; right: Float32Array }> = {};
-  const stemBlobs: Record<string, Blob> = {};
-
-  let usedNativeDemucs = false;
   if (isNativeAndroid()) {
     try {
       const check = await MusiMixNative.isAvailable();
       if (check.available && check.modelLoaded) {
+        job = { ...job, status: 'separating', progress: 30, stage: 'Staging audio for background AI...' };
+        onProgress(job);
+        const inputPath = await streamStereoToNativeWav(
+          jobId,
+          decoded.left,
+          decoded.right,
+          sampleRate
+        );
+        // Release decoded PCM arrays from JS heap BEFORE running native ONNX
+        decoded = null;
+
         const sub = await MusiMixNative.addListener('musimixProgress', (ev) => {
           job = { ...job, status: 'separating', progress: ev.progress, stage: ev.stage };
           onProgress(job);
         });
         try {
-          const wavBlob = encodeWavBlob(left, right, sampleRate);
-          const wavB64 = arrayBufferToBase64(await wavBlob.arrayBuffer());
-          const res = await MusiMixNative.separateAudio({
-            audioBase64: wavB64,
-            sampleRate,
-            channels: 2,
-            jobId,
-          });
-          for (const [name, b64] of Object.entries(res.stemPaths)) {
-            const bytes = base64ToUint8Array(b64);
-            const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' });
-            stemBlobs[name] = blob;
-            const stemDec = await decodeAudioToStereo44k(bytes.buffer as ArrayBuffer);
-            baseStemsData[name] = { left: stemDec.left, right: stemDec.right };
-          }
-          usedNativeDemucs = Object.keys(baseStemsData).length >= 6;
+          const res = await MusiMixNative.separateAudioFile({ inputPath, jobId });
+          const genericStems: StemInfo[] = ['vocals', 'guitar', 'bass', 'drums', 'piano', 'other'].map(
+            (name) => {
+              const [label, color] = GENERIC_META[name];
+              return {
+                name,
+                label,
+                color,
+                url: `native://${res.stemFiles[name]}`,
+                peaks: res.peaks?.[name] || [],
+              };
+            }
+          );
+          const flamencoStems: StemInfo[] = ['guitar', 'vocals', 'palmas', 'cajon', 'bass', 'jaleo'].map(
+            (name) => {
+              const [label, color] = FLAMENCO_META[name];
+              return {
+                name,
+                label,
+                color,
+                url: `native://${res.stemFiles[name]}`,
+                peaks: res.peaks?.[name] || [],
+              };
+            }
+          );
+          const readyJob: JobStatus = {
+            ...job,
+            status: 'ready',
+            progress: 100,
+            stage: 'On-device AI Demucs stems ready',
+            bpm: rhythmInfo.bpm,
+            raw_bpm: rhythmInfo.rawBpm,
+            beat_offset: rhythmInfo.beatOffset,
+            rhythm: rhythmInfo.rhythm,
+            rhythm_label: rhythmInfo.rhythmLabel,
+            duration: res.duration || duration,
+            stems: genericStems,
+            flamenco_stems: flamencoStems,
+          };
+          return saveOfflineJob(readyJob, {});
         } finally {
           await sub.remove();
         }
       }
     } catch (err) {
       console.warn('Native Android Demucs unavailable, using offline DSP fallback:', err);
+      if (!decoded) {
+        throw err instanceof Error ? err : new Error('On-device Demucs background separation failed');
+      }
     }
   }
 
-  if (!usedNativeDemucs) {
-    job = {
-      ...job,
-      status: 'separating',
-      progress: 48,
-      stage: 'Separating stems offline via on-device DSP...',
-    };
-    onProgress(job);
-    const bands = separateFallbackBandsOffline(left, right, sampleRate);
-    Object.assign(baseStemsData, bands);
-    for (const [name, ch] of Object.entries(bands)) {
-      stemBlobs[name] = encodeWavBlob(ch.left, ch.right, sampleRate);
-    }
+  const baseStemsData: Record<string, { left: Float32Array; right: Float32Array }> = {};
+  const stemBlobs: Record<string, Blob> = {};
+
+  job = {
+    ...job,
+    status: 'separating',
+    progress: 48,
+    stage: 'Separating stems offline via on-device DSP...',
+  };
+  onProgress(job);
+  const bands = separateFallbackBandsOffline(decoded!.left, decoded!.right, sampleRate);
+  decoded = null;
+  Object.assign(baseStemsData, bands);
+  for (const [name, ch] of Object.entries(bands)) {
+    stemBlobs[name] = encodeWavBlob(ch.left, ch.right, sampleRate);
   }
 
   job = { ...job, progress: 82, stage: 'Building Flamenco & Generic stem channels...' };
@@ -183,9 +273,7 @@ export async function processFileOfflineOnDevice(
     ...job,
     status: 'ready',
     progress: 100,
-    stage: usedNativeDemucs
-      ? 'On-device AI Demucs stems ready'
-      : 'Offline stems & BPM ready',
+    stage: 'Offline stems & BPM ready',
     bpm: rhythmInfo.bpm,
     raw_bpm: rhythmInfo.rawBpm,
     beat_offset: rhythmInfo.beatOffset,
@@ -249,12 +337,11 @@ export async function generateTabsOfflineForJob(
     rhythm: RhythmType;
   }
 ): Promise<GuitarTabResponse> {
-  const blobs = await getOfflineStemBlobs(job.job_id);
-  const guitarBlob = blobs?.guitar;
-  if (!guitarBlob) {
+  const buf = await loadOfflineStemArrayBuffer(job, 'guitar');
+  if (!buf) {
     throw new Error('Offline guitar stem not found in device storage.');
   }
-  const decoded = await decodeAudioToStereo44k(await guitarBlob.arrayBuffer());
+  const decoded = await decodeAudioToStereo44k(buf);
   const tab = await generateGuitarTabOffline(
     job.job_id,
     decoded.left,
@@ -277,12 +364,11 @@ export async function analyzeVocalsOfflineForJob(
     rhythm: RhythmType;
   }
 ): Promise<VocalAnalysisResponse> {
-  const blobs = await getOfflineStemBlobs(job.job_id);
-  const vocalBlob = blobs?.vocals;
-  if (!vocalBlob) {
+  const buf = await loadOfflineStemArrayBuffer(job, 'vocals');
+  if (!buf) {
     throw new Error('Offline vocal stem not found in device storage.');
   }
-  const decoded = await decodeAudioToStereo44k(await vocalBlob.arrayBuffer());
+  const decoded = await decodeAudioToStereo44k(buf);
   const res = analyzeVocalsOffline(
     job.job_id,
     decoded.left,
@@ -303,10 +389,11 @@ export async function recalibrateRhythmOfflineForJob(
   rhythm: 'auto' | RhythmType,
   mode: MixerMode
 ): Promise<JobStatus> {
-  const blobs = await getOfflineStemBlobs(job.job_id);
-  const srcBlob = blobs?.drums ?? blobs?.guitar;
-  if (!srcBlob) return job;
-  const decoded = await decodeAudioToStereo44k(await srcBlob.arrayBuffer());
+  const buf =
+    (await loadOfflineStemArrayBuffer(job, 'drums')) ??
+    (await loadOfflineStemArrayBuffer(job, 'guitar'));
+  if (!buf) return job;
+  const decoded = await decodeAudioToStereo44k(buf);
   const info = detectRhythmAndBpmOffline(
     decoded.left,
     decoded.right,
@@ -322,7 +409,8 @@ export async function recalibrateRhythmOfflineForJob(
     rhythm: info.rhythm,
     rhythm_label: info.rhythmLabel,
   };
-  return saveOfflineJob(updated, blobs!);
+  const blobs = (await getOfflineStemBlobs(job.job_id)) ?? {};
+  return saveOfflineJob(updated, blobs);
 }
 
 export async function updateOfflineJobMetadata(job: JobStatus): Promise<JobStatus> {
@@ -331,34 +419,43 @@ export async function updateOfflineJobMetadata(job: JobStatus): Promise<JobStatu
 }
 
 export async function exportOfflineMixWav(
-  jobId: string,
+  job: JobStatus,
   gains: Record<string, number>
 ): Promise<Blob> {
-  const blobs = await getOfflineStemBlobs(jobId);
-  if (!blobs) {
-    throw new Error('Offline audio stems not found for export.');
-  }
-  const activeEntries = Object.entries(blobs).filter(([name]) => (gains[name] ?? 0) > 0.001);
-  if (activeEntries.length === 0) {
+  const activeStemNames = Array.from(
+    new Set(
+      [...(job.stems || []), ...(job.flamenco_stems || [])]
+        .map((s) => s.name)
+        .filter((name) => (gains[name] ?? 0) > 0.001)
+    )
+  );
+  if (activeStemNames.length === 0) {
     throw new Error('All stems are muted; unmute at least one stem to export.');
   }
-  const decodedList = await Promise.all(
-    activeEntries.map(async ([name, blob]) => ({
-      gain: gains[name] ?? 1.0,
-      audio: await decodeAudioToStereo44k(await blob.arrayBuffer()),
-    }))
-  );
-  const sampleRate = decodedList[0].audio.sampleRate;
-  const maxLen = decodedList.reduce((m, item) => Math.max(m, item.audio.left.length), 0);
-  const mixL = new Float32Array(maxLen);
-  const mixR = new Float32Array(maxLen);
-  for (const { gain, audio } of decodedList) {
-    const len = audio.left.length;
+  let mixL: Float32Array | null = null;
+  let mixR: Float32Array | null = null;
+  let sampleRate = 44100;
+
+  for (const name of activeStemNames) {
+    const buf = await loadOfflineStemArrayBuffer(job, name);
+    if (!buf) continue;
+    const audio = await decodeAudioToStereo44k(buf);
+    sampleRate = audio.sampleRate;
+    if (!mixL || !mixR) {
+      mixL = new Float32Array(audio.left.length);
+      mixR = new Float32Array(audio.right.length);
+    }
+    const g = gains[name] ?? 1.0;
+    const len = Math.min(mixL.length, audio.left.length);
     for (let i = 0; i < len; i++) {
-      mixL[i] += audio.left[i] * gain;
-      mixR[i] += audio.right[i] * gain;
+      mixL[i] += audio.left[i] * g;
+      mixR[i] += audio.right[i] * g;
     }
   }
+  if (!mixL || !mixR) {
+    throw new Error('Offline audio stems not found for export.');
+  }
+  const maxLen = mixL.length;
   for (let i = 0; i < maxLen; i++) {
     if (mixL[i] > 0.98 || mixL[i] < -0.98) mixL[i] = Math.tanh(mixL[i]);
     if (mixR[i] > 0.98 || mixR[i] < -0.98) mixR[i] = Math.tanh(mixR[i]);

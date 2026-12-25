@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { SimpleFilter, SoundTouch } from 'soundtouchjs';
 import { resolveApiUrl } from '../api';
 import { getOfflineStemBlobs } from '../offline/offlineLibrary';
@@ -366,28 +367,34 @@ export class MixerEngine {
       }
     }
 
-    const decoded = await Promise.all(
-      stems.map(async (stem) => {
-        let arrayBuf: ArrayBuffer;
-        if (stem.url.startsWith('/offline/')) {
-          const blob = offlineBlobs?.[stem.name];
-          if (!blob) {
-            throw new Error(`Offline stem ${stem.label} missing from device storage`);
-          }
-          arrayBuf = await blob.arrayBuffer();
-        } else {
-          const resp = await fetch(resolveApiUrl(stem.url));
-          if (!resp.ok) {
-            throw new Error(`Failed to fetch stem ${stem.label}`);
-          }
-          arrayBuf = await resp.arrayBuffer();
+    const decoded: { name: string; audioBuf: AudioBuffer }[] = [];
+    for (const stem of stems) {
+      let arrayBuf: ArrayBuffer;
+      if (stem.url.startsWith('/offline/')) {
+        const blob = offlineBlobs?.[stem.name];
+        if (!blob) {
+          throw new Error(`Offline stem ${stem.label} missing from device storage`);
         }
-        const audioBuf = await this.ctx!.decodeAudioData(arrayBuf);
-        loadedCount += 1;
-        this.callbacks.onLoadProgress?.(loadedCount, total);
-        return { name: stem.name, audioBuf };
-      })
-    );
+        arrayBuf = await blob.arrayBuffer();
+      } else if (stem.url.startsWith('native://')) {
+        const fileSrc = Capacitor.convertFileSrc(stem.url.slice('native://'.length));
+        const resp = await fetch(fileSrc);
+        if (!resp.ok) {
+          throw new Error(`Failed to read native stem ${stem.label}`);
+        }
+        arrayBuf = await resp.arrayBuffer();
+      } else {
+        const resp = await fetch(resolveApiUrl(stem.url));
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch stem ${stem.label}`);
+        }
+        arrayBuf = await resp.arrayBuffer();
+      }
+      const audioBuf = await this.ctx!.decodeAudioData(arrayBuf);
+      decoded.push({ name: stem.name, audioBuf });
+      loadedCount += 1;
+      this.callbacks.onLoadProgress?.(loadedCount, total);
+    }
 
     this.loadedStems = decoded.map(({ name, audioBuf }) => {
       const left = audioBuf.getChannelData(0);

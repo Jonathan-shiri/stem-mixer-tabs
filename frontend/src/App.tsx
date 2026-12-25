@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   AlertTriangle,
   BookmarkCheck,
@@ -233,18 +234,18 @@ export function App() {
             }
           }
           handleResolveUrlRef.current(shared.url);
-        } else if (shared.kind === 'audio' && shared.base64) {
-          const bin = atob(shared.base64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) {
-            bytes[i] = bin.charCodeAt(i);
+        } else if (shared.kind === 'audio' && shared.filePath) {
+          const resp = await fetch(Capacitor.convertFileSrc(shared.filePath));
+          if (resp.ok) {
+            const blob = await resp.blob();
+            const file = new File(
+              [blob],
+              shared.fileName || 'shared_audio.mp3',
+              { type: shared.mimeType || blob.type || 'audio/mpeg' }
+            );
+            MusiMixNative.deleteCacheFile({ filePath: shared.filePath }).catch(() => {});
+            handleUploadFileRef.current(file);
           }
-          const file = new File(
-            [bytes.buffer],
-            shared.fileName || 'shared_audio.mp3',
-            { type: shared.mimeType || 'audio/mpeg' }
-          );
-          handleUploadFileRef.current(file);
         }
       } catch {
         // ignore transient share read error
@@ -880,7 +881,7 @@ export function App() {
       const speedRatio = baseBpm > 0 ? targetBpm / baseBpm : 1;
       const ext = isOffline ? 'wav' : 'mp3';
       const blob = isOffline
-        ? await exportOfflineMixWav(activeJob.job_id, gains)
+        ? await exportOfflineMixWav(activeJob, gains)
         : await exportCustomMix(
             activeJob.job_id,
             gains,

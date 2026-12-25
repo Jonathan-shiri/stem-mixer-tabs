@@ -4,16 +4,17 @@ export interface NativeSeparationResult {
   jobId: string;
   sampleRate: number;
   duration: number;
-  stemPaths: Record<string, string>; // stemName -> base64 or file URI
+  stemFiles: Record<string, string>; // stemName -> native absolute file path
+  peaks: Record<string, number[]>;
 }
 
 export interface SharedMediaPayload {
   hasShare: boolean;
   kind?: 'url' | 'audio';
   url?: string;
+  filePath?: string;
   fileName?: string;
   mimeType?: string;
-  base64?: string;
 }
 
 export interface MusiMixNativePlugin {
@@ -21,12 +22,18 @@ export interface MusiMixNativePlugin {
   getSavedServerUrl(): Promise<{ url: string }>;
   setSavedServerUrl(options: { url: string }): Promise<{ url: string }>;
   consumePendingShare(): Promise<SharedMediaPayload>;
-  separateAudio(options: {
-    audioBase64: string;
+  beginAudioUpload(options: {
+    jobId: string;
+    totalFrames: number;
     sampleRate: number;
-    channels: number;
+  }): Promise<{ path: string }>;
+  appendAudioChunk(options: { jobId: string; base64: string }): Promise<void>;
+  separateAudioFile(options: {
+    inputPath: string;
     jobId: string;
   }): Promise<NativeSeparationResult>;
+  deleteNativeJob(options: { jobId: string }): Promise<void>;
+  deleteCacheFile(options: { filePath: string }): Promise<void>;
   addListener(
     eventName: 'musimixProgress',
     listenerFunc: (info: { stage: string; progress: number }) => void
